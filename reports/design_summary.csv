@@ -1,0 +1,11 @@
+,A_complete,B_stratified
+|pre bet imbalance| %,3.346,1.99
+|pre NGR imbalance| $,53.323,50.266
+NGR naive: mean effect $,-0.946,24.742
+NGR naive: sign-wrong & p<0.05 %,0.0,0.0
+NGR naive: significant (either sign) %,2.5,10.0
+NGR stratified: mean effect $,-0.252,24.742
+NGR stratified: SD $,62.159,69.021
+Bets CUPED: mean rel lift %,7.857,8.002
+Bets CUPED: CI covers 8% %,95.0,95.0
+Bets CUPED: mean CI width (rel) %,2.15,2.164

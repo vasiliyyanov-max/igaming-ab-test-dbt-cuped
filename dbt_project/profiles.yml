@@ -1,0 +1,7 @@
+igaming_ab:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('IGAMING_DB', '../igaming_analytics.duckdb') }}"
+      threads: 4

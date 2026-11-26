@@ -1,0 +1,16 @@
+name: igaming_ab
+version: "1.0.0"
+config-version: 2
+profile: igaming_ab
+
+model-paths: ["models"]
+test-paths: ["tests"]
+target-path: "target"
+clean-targets: ["target"]
+
+models:
+  igaming_ab:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table

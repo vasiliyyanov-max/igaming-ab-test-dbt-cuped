@@ -1,0 +1,18 @@
+version: 2
+
+models:
+  - name: fct_player_experiment
+    description: "One row per player: pre-period (CUPED covariate) and post-period NGR outcome, with variant assignment."
+    columns:
+      - name: player_id
+        tests:
+          - unique
+          - not_null
+      - name: variant
+        tests:
+          - accepted_values:
+              arguments:
+                values: ['control_A', 'treatment_B']
+      - name: post_ngr
+        tests:
+          - not_null

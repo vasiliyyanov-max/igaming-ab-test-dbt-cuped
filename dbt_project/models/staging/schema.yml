@@ -1,0 +1,26 @@
+version: 2
+
+models:
+  - name: stg_game_rounds
+    description: "One row per round, deduplicated, typed."
+    columns:
+      - name: round_id
+        tests:
+          - unique
+          - not_null
+      - name: player_id
+        tests:
+          - not_null
+      - name: variant
+        tests:
+          - accepted_values:
+              arguments:
+                values: ['control_A', 'treatment_B']
+      - name: experiment_period
+        tests:
+          - accepted_values:
+              arguments:
+                values: ['pre_experiment', 'post_experiment']
+      - name: bet_amount
+        tests:
+          - not_null

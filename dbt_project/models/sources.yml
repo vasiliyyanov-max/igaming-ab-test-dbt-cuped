@@ -1,0 +1,8 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: raw
+    tables:
+      - name: raw_game_rounds
+        description: "Raw round-level game events loaded from the event stream (here: synthetic CSV)."
