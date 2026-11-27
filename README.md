@@ -1,193 +1,193 @@
-# A/B-тестирование в iGaming: хранилище на DuckDB + dbt, CUPED и устойчивость к редким выигрышам
+# A/B Testing in iGaming: DuckDB + dbt Warehouse, CUPED, and Robustness to Rare Wins
 
-Демонстрационный стенд на синтетических данных, полностью самодостаточный. Он генерирует раундовые данные игры на деньги, строит слои хранилища (staging → marts) с тестами качества dbt и оценивает A/B-тест по выручке на игрока (NGR, net gaming revenue) в долларах США.
+A self-contained demonstration environment built on synthetic data. It generates round-level data for real-money games, builds warehouse layers (staging → marts) with dbt data-quality tests, and evaluates an A/B test on net gaming revenue (NGR) per player in US dollars.
 
-> **Примечание о данных.** Все данные синтетические. Они генерируются детерминированно (`scripts/data_generator.py`, seed 42). В проекте нет реальных или клиентских данных. Цель проекта: проверить методологию и архитектуру конвейера. Эффект +8% в симуляции заложен заранее: это проверка того, восстанавливает ли метод известный эффект, а не результат реальной игры.
+> **Data note.** All data is synthetic. It is generated deterministically (`scripts/data_generator.py`, seed 42). The project contains no real or client data. The goal is to verify the methodology and the pipeline architecture. The +8% effect in the simulation is planted in advance: this checks whether the method recovers a known effect, not a result from real gameplay.
 
-## 1. Бизнес-задача
+## 1. Business Problem
 
-Продуктовая команда выпускает новую игровую механику и хочет знать в деньгах: **сколько дополнительного NGR приносит каждый игрок за 14 дней?**
+A product team releases a new game mechanic and wants to know, in money terms: **how much additional NGR does each player generate over 14 days?**
 
-В iGaming это трудно по двум причинам:
+In iGaming this is hard for two reasons:
 
-1. **Тяжёлые хвосты.** Один джекпот (в симуляции до 1500× ставки) может изменить NGR игрока на тысячи долларов. Стандартные ошибки и тесты, опирающиеся на нормальное распределение, при таком хвосте ненадёжны.
-2. **Объём и маржа смешаны.** NGR = объём ставок × маржа (house edge). Фича может менять объём (продуктовый эффект) или выплаты (математику игры). Их нужно измерять отдельно: изменение маржи — это изменение математической модели игры, которое требует отдельного согласования.
+1. **Heavy tails.** A single jackpot (up to 1500× the stake in the simulation) can change a player's NGR by thousands of dollars. Standard errors and tests that rely on the normal distribution are unreliable under such tails.
+2. **Volume and margin are mixed.** NGR = betting volume × margin (house edge). A feature can change volume (a product effect) or payouts (the game's math). These must be measured separately: changing the margin means changing the game's mathematical model, which requires separate sign-off.
 
-## 2. Проектные решения
+## 2. Design Decisions
 
-| Решение | Выбор | Почему |
+| Decision | Choice | Why |
 |---|---|---|
-| Единица рандомизации и анализа | Игрок (`player_id`) | Игроки распределяются по группам, а раунды внутри одного игрока не независимы. |
-| Единица эффекта | USD NGR на игрока за 14 дней | Понятно собственнику бизнеса, сравнимо со стоимостью фичи. |
-| Первичная метрика | NGR на игрока в постпериоде | Бизнес-результат. |
-| Декомпозиция | Ставки (объём) и NGR / ставки (маржа) | Отделяет продуктовый эффект от математического. |
-| Снижение дисперсии | CUPED с ковариатой из пре-периода | Стандартный несмещённый метод, дешёвый в реализации. Ковариата должна быть измерена до рандомизации. |
-| Устойчивость | Винзоризация, перестановочный тест, кластерная ошибка | Для тяжёлых хвостов нужны проверки без предположения о нормальности. |
-| Валидность | A/A-тест на пре-периоде | Если группы различаются до старта теста, рандомизация под вопросом. |
-| Дизайн рандомизации | Полная (v2) и стратифицированная (v3, сравнение в симуляции) | Проверяем, помогает ли баланс по прошлым ставкам. |
-| Хранилище | DuckDB + dbt-duckdb | Работает локально без сервера. Та же структура моделей и тестов переносится на ClickHouse или Snowflake. |
+| Unit of randomization and analysis | Player (`player_id`) | Players are assigned to groups, and rounds within one player are not independent. |
+| Unit of effect | USD of NGR per player over 14 days | Understandable to a business owner and comparable to the cost of a feature. |
+| Primary metric | NGR per player in the post-period | The business outcome. |
+| Decomposition | Stakes (volume) and NGR / stakes (margin) | Separates the product effect from the mathematical effect. |
+| Variance reduction | CUPED with a pre-period covariate | A standard unbiased method, cheap to implement. The covariate must be measured before randomization. |
+| Robustness | Winsorization, permutation test, cluster-robust error | Heavy tails require checks that do not assume normality. |
+| Validity | A/A test on the pre-period | If groups differ before the test starts, the randomization is in question. |
+| Randomization design | Complete (v2) and stratified (v3, compared in simulation) | Checks whether balancing on past stakes helps. |
+| Warehouse | DuckDB + dbt-duckdb | Runs locally without a server. The same model and test structure transfers to ClickHouse or Snowflake. |
 
-## 3. Архитектура
+## 3. Architecture
 
 ```
-scripts/data_generator.py     → data/raw_game_rounds.csv        (синтетический поток событий, ~1,04 млн раундов)
-        ↓ загрузка в схему raw (в продакшене: Airflow / ELT)
+scripts/data_generator.py     → data/raw_game_rounds.csv        (synthetic event stream, ~1.04 million rounds)
+        ↓ load into the raw schema (in production: Airflow / ELT)
 DuckDB  raw.raw_game_rounds
         ↓ dbt
-models/staging/stg_game_rounds.sql          (view: типы, дедупликация, один раунд = одна строка)
-models/marts/fct_player_experiment.sql      (table: одна строка на игрока, метрики пре- и постпериода)
-        ↓ тесты dbt
-  unique / not_null / accepted_values по ключам и вариантам
-  assert_ngr_identity             NGR = ставка − выигрыш в каждом раунде
-  assert_mart_matches_staging     в витрину не потеряно ни одного раунда (сверка)
+models/staging/stg_game_rounds.sql          (view: types, deduplication, one round = one row)
+models/marts/fct_player_experiment.sql      (table: one row per player, pre- and post-period metrics)
+        ↓ dbt tests
+  unique / not_null / accepted_values on keys and variants
+  assert_ngr_identity             NGR = stake − win in every round
+  assert_mart_matches_staging     no rounds lost in the mart (reconciliation)
         ↓ Python
 scripts/ab_analysis.py              → reports/results.md
-scripts/simulate_designs.py         → reports/design_summary.csv (сравнение дизайнов)
+scripts/simulate_designs.py         → reports/design_summary.csv (design comparison)
 ```
 
-Полный запуск: `python run_pipeline.py`. Если любой тест dbt не проходит, конвейер останавливается.
+Full run: `python run_pipeline.py`. If any dbt test fails, the pipeline stops.
 
-## 4. Методы
+## 4. Methods
 
 ### CUPED (Controlled-experiment Using Pre-experiment Data)
 
-Для игрока *i* с результатом Y (NGR в постпериоде) и ковариатой X (NGR или ставки в пре-периоде):
+For player *i* with outcome Y (NGR in the post-period) and covariate X (NGR or stakes in the pre-period):
 
 ```
-Y_cuped = Y − θ · (X − среднее(X))
+Y_cuped = Y − θ · (X − mean(X))
 θ       = Cov(Y, X) / Var(X)
 ```
 
-X измерен до рандомизации, поэтому не зависит от воздействия. Поправка не смещает разницу средних, а дисперсия падает примерно на (1 − ρ²), где ρ — корреляция X и Y.
+X is measured before randomization, so it is not affected by the treatment. The adjustment does not bias the difference in means, and the variance decreases by approximately (1 − ρ²), where ρ is the correlation between X and Y.
 
-### Перестановочный тест
+### Permutation Test
 
-Случайно перемешиваем метки групп 5 000 раз и сравниваем наблюдаемую разницу средних с разностями при перемешивании. Не требует нормальности, поэтому это честная проверка для тяжёлых хвостов.
+We randomly shuffle the group labels 5,000 times and compare the observed difference in means with the differences obtained after shuffling. It does not require normality, so it is an honest check for heavy tails.
 
-### Кластерные стандартные ошибки
+### Cluster-Robust Standard Errors
 
-Если данных несколько строк на игрока (данные «игрок-день»), обычная ошибка МНК предполагает независимость. Кластеризация по `player_id` учитывает корреляцию внутри игрока.
+If there are several rows per player ("player-day" data), the standard OLS error assumes independence. Clustering by `player_id` accounts for correlation within each player.
 
-### Стратифицированная рандомизация (v3)
+### Stratified Randomization (v3)
 
-Игроков делим на пять страт по квинтилям ставок в пре-периоде, внутри каждой страты распределяем 50/50. Оценка эффекта — средняя по стратам с весами по размеру страты. Это проверяется отдельной симуляцией (см. раздел 5.3).
+Players are split into five strata by quintiles of pre-period stakes. Within each stratum, players are assigned 50/50. The effect estimate is the average across strata, weighted by stratum size. This is checked in a separate simulation (see section 5.3).
 
-### Размер выборки
+### Sample Size
 
-Игроков в каждой группе для мощности 80% при α = 0.05 (двусторонний):
+Players per group for 80% power at α = 0.05 (two-sided):
 
 ```
 n = 2 · (z_{α/2} + z_β)² · σ² / δ²
 ```
 
-σ — стандартное отклонение исхода на игрока, δ — минимальный эффект в долларах.
+σ is the standard deviation of the outcome per player; δ is the minimum effect in dollars.
 
-## 5. Результаты
+## 5. Results
 
-Все цифры берутся из `reports/results.md` и `reports/design_summary.csv`, которые создаёт конвейер.
+All figures are taken from `reports/results.md` and `reports/design_summary.csv`, which the pipeline generates.
 
-**Истинный эффект в симуляции:** у группы treatment объём ставок в постпериоде на 8% выше. Выигрыши на ставку одинаковы в обеих группах. При марже около 4.9% ожидаемый эффект на NGR составляет примерно **+$10 на игрока** за 14 дней.
+**True effect in the simulation:** the treatment group's betting volume in the post-period is 8% higher. Win rates per stake are identical in both groups. With a margin of about 4.9%, the expected NGR effect is about **+$10 per player** over 14 days.
 
-### 5.1. Валидность: A/A на пре-периоде
+### 5.1. Validity: A/A on the Pre-Period
 
-| Показатель | Контроль | Тест | Разница | 95% ДИ | p |
+| Metric | Control | Test | Difference | 95% CI | p |
 |---|---|---|---|---|---|
-| NGR пре-периода | $61.37 | $176.16 | +114.79 | [−33.37; +262.95] | 0.129 |
-| Ставки пре-периода | $2 683.62 | $2 741.74 | +58.11 | [−156.72; +272.94] | 0.596 |
+| Pre-period NGR | $61.37 | $176.16 | +114.79 | [−33.37; +262.95] | 0.129 |
+| Pre-period stakes | $2,683.62 | $2,741.74 | +58.11 | [−156.72; +272.94] | 0.596 |
 
-До эксперимента значимых различий нет. Однако разница по NGR идёт в направлении, противоположном итоговому эффекту. Это первый сигнал, что редкие события распределены между группами неравномерно.
+There are no significant differences before the experiment. However, the NGR difference points in the direction opposite to the final effect. This is the first signal that rare events were distributed unevenly between the groups.
 
-### 5.2. Основные результаты
+### 5.2. Main Results
 
-**Объём ставок (надёжный результат):**
+**Betting volume (reliable result):**
 
-| Метод | Контроль | Тест | Эффект | 95% ДИ | p |
+| Method | Control | Test | Effect | 95% CI | p |
 |---|---|---|---|---|---|
-| Наивная разница | $2 688.86 | $2 952.22 | +263.35 | [+38.77; +487.94] | 0.022 |
-| CUPED (ставки пре-периода) | $2 718.74 | $2 921.85 | **+203.11 (+7.6%)** | [+174.18; +232.04] | < 0.001 |
+| Naive difference | $2,688.86 | $2,952.22 | +263.35 | [+38.77; +487.94] | 0.022 |
+| CUPED (pre-period stakes) | $2,718.74 | $2,921.85 | **+203.11 (+7.6%)** | [+174.18; +232.04] | < 0.001 |
 
-CUPED по ставкам снижает дисперсию на 98.2% (корреляция пре и пост 0.991). Оценка совпадает с заложенными +8%.
+CUPED on stakes reduces variance by 98.2% (pre/post correlation 0.991). The estimate matches the planted +8%.
 
-**NGR (бизнес-метрика, результат ненадёжен):**
+**NGR (business metric, unreliable result):**
 
-| Метод | Контроль | Тест | Эффект | 95% ДИ | p |
+| Method | Control | Test | Effect | 95% CI | p |
 |---|---|---|---|---|---|
-| Наивная разница | $244.42 | $55.75 | −188.67 | [−317.11; −60.22] | 0.004 |
-| CUPED (NGR пре-периода) | $249.15 | $50.94 | −198.21 | [−326.05; −70.37] | 0.002 |
-| Винзоризация 1–99% | $259.44 | $102.17 | −157.27 | [−260.76; −53.77] | 0.003 |
+| Naive difference | $244.42 | $55.75 | −188.67 | [−317.11; −60.22] | 0.004 |
+| CUPED (pre-period NGR) | $249.15 | $50.94 | −198.21 | [−326.05; −70.37] | 0.002 |
+| Winsorization 1–99% | $259.44 | $102.17 | −157.27 | [−260.76; −53.77] | 0.003 |
 
-Перестановочный тест даёт p = 0.005. Однако доля игроков с джекпотом в постпериоде: 28.9% в контроле и 36.0% в тесте. Редкие крупные выигрыши случайно распределились неравномерно. CUPED по NGR снижает дисперсию всего на 0.9%: корреляция пре- и постпериода NGR равна 0.096, поскольку NGR определяется джекпотами.
+The permutation test gives p = 0.005. However, the share of players with a jackpot in the post-period was 28.9% in control and 36.0% in test. Rare large wins were distributed unevenly by chance. CUPED on NGR reduces variance by only 0.9%: the correlation between pre- and post-period NGR is 0.096, because NGR is driven by jackpots.
 
-**Вывод:** NGR-результат выглядит значимым, но в симуляции истинный эффект положительный (~+$10). Отрицательный знак получен из-за дисбаланса редких событий. Этот результат нельзя использовать для решения.
+**Conclusion:** the NGR result looks significant, but in the simulation the true effect is positive (~+$10). The negative sign comes from an imbalance in rare events. This result must not be used for a decision.
 
-### 5.3. Сравнение дизайнов рандомизации (40 независимых симуляций)
+### 5.3. Comparison of Randomization Designs (40 Independent Simulations)
 
-| Показатель | Полная рандомизация | Стратифицированная |
+| Metric | Complete randomization | Stratified randomization |
 |---|---|---|
-| Дисбаланс ставок пре-периода (среднее по модулю) | 3.35% | **1.99%** |
-| Дисбаланс NGR пре-периода (среднее по модулю) | $53.32 | $50.27 |
-| Значимый NGR с обратным знаком (p < 0.05) | 0 из 40 | 0 из 40 |
-| Значимый NGR любого знака | 2.5% | 10% |
-| CUPED по объёму: средний лифт | 7.86% | 8.00% |
-| Доля 95% ДИ, содержащих истинные 8% | 95% | 95% |
+| Pre-period stakes imbalance (mean absolute value) | 3.35% | **1.99%** |
+| Pre-period NGR imbalance (mean absolute value) | $53.32 | $50.27 |
+| Significant NGR with the wrong sign (p < 0.05) | 0 of 40 | 0 of 40 |
+| Significant NGR of either sign | 2.5% | 10% |
+| CUPED on volume: average lift | 7.86% | 8.00% |
+| Share of 95% CIs containing the true 8% | 95% | 95% |
 
-Что это значит:
-- Стратификация уменьшает дисбаланс по объёму примерно на 40%. Это подтверждено на 40 запусках.
-- Дисбаланс NGR она не убирает: джекпоты постпериода нельзя сбалансировать заранее.
-- Ложно значимого NGR с обратным знаком не было ни в одном дизайне. Результат основного запуска (seed 42) является хвостовым событием.
-- При 40 запусках стандартная ошибка средней оценки NGR около $11. Различия между дизайнами по NGR статистически не доказаны, поэтому стратификацию не рекомендуется описывать как улучшение NGR-оценки.
+What this means:
+- Stratification reduces the volume imbalance by about 40%. This is confirmed across 40 runs.
+- It does not remove the NGR imbalance: post-period jackpots cannot be balanced in advance.
+- No design produced a falsely significant NGR result with the wrong sign. The result of the main run (seed 42) is a tail event.
+- With 40 runs, the standard error of the average NGR estimate is about $11. The differences between designs on NGR are not statistically proven, so stratification should not be described as an improvement in the NGR estimate.
 
-### 5.4. Размер выборки для 80% мощности
+### 5.4. Sample Size for 80% Power
 
-NGR-SD на игрока: сырой $1 263, после CUPED $1 243, после винзоризации $1 096.
+Per-player NGR standard deviation: raw $1,263, after CUPED $1,243, after winsorization $1,096.
 
-| Эффект (USD NGR на игрока) | Игроков на группу, сырой | CUPED | Винзоризация |
+| Effect (USD NGR per player) | Players per group, raw | CUPED | Winsorization |
 |---|---|---|---|
-| $1 | 25 048 749 | 24 242 898 | 18 843 280 |
-| $2 | 6 262 188 | 6 060 725 | 4 710 820 |
-| $5 | 1 001 950 | 969 716 | 753 732 |
-| $10 | 250 488 | 242 429 | 188 433 |
-| $20 | 62 622 | 60 608 | 47 109 |
+| $1 | 25,048,749 | 24,242,898 | 18,843,280 |
+| $2 | 6,262,188 | 6,060,725 | 4,710,820 |
+| $5 | 1,001,950 | 969,716 | 753,732 |
+| $10 | 250,488 | 242,429 | 188,433 |
+| $20 | 62,622 | 60,608 | 47,109 |
 
-**Вывод для бизнеса:** при текущей дисперсии эффект на NGR в $10 на игрока потребует около 250 тысяч игроков в каждой группе. Поэтому NGR не может быть первичной метрикой для небольших эффектов.
+**Business conclusion:** at the current variance, detecting an NGR effect of $10 per player would require about 250,000 players in each group. Therefore NGR cannot be the primary metric for small effects.
 
-### 5.5. Кластерная проверка
+### 5.5. Cluster Check
 
-На уровне «игрок-день» кластеризация почти не меняет стандартную ошибку: 4.691 против 4.683. Это ожидаемо: джекпоты независимы между раундами, внутриигровая корреляция слабая. На реальных данных с устойчивыми привычками игроков кластеризация обычно увеличивает ошибку.
+At the player-day level, clustering barely changes the standard error: 4.691 versus 4.683. This is expected: jackpots are independent across rounds, so within-player correlation is weak. On real data with stable player habits, clustering usually increases the error.
 
-## 6. Что это значит на практике
+## 6. What This Means in Practice
 
-1. **Первичная метрика — объём ставок с CUPED по пре-периоду.** Маржа (NGR / ставки) — guardrail с заранее заданным порогом.
-2. **Стратифицируйте рандомизацию** по историческим ставкам. Это уменьшает дисбаланс по измеряемым признакам.
-3. **Не делайте выводов по одному NGR-результату без проверки баланса редких событий.**
-4. **Заранее фиксируйте** метрику, минимальный эффект в долларах, размер выборки и план анализа.
-5. **Мониторьте долю игроков с крупными выигрышами** по группам как проверку качества данных.
+1. **Primary metric: betting volume with CUPED on the pre-period.** Margin (NGR / stakes) is a guardrail with a predefined threshold.
+2. **Stratify randomization** by historical stakes. This reduces imbalance on measured characteristics.
+3. **Do not draw conclusions from a single NGR result** without checking the balance of rare events.
+4. **Define in advance** the metric, the minimum effect in dollars, the sample size, and the analysis plan.
+5. **Monitor the share of players with large wins** by group as a data-quality check.
 
-## 7. Ограничения
+## 7. Limitations
 
-- Синтетические данные: поведение игроков упрощено (нет сессий, бонусов, оттока, лимитов ответственной игры).
-- Одна механика и одно окно 14 дней. Нет сезонности и эффекта новизны.
-- Маржа в симуляции постоянна. В реальности изменения маржи — отдельная задача с регуляторным согласованием.
-- Оценки мощности используют нормальную аппроксимацию и независимость игроков. Это ориентир, а не гарантия.
-- Симуляция стратификации: 40 запусков — достаточно для оценки дисбаланса, но мало для точных оценок NGR-эффекта.
+- Synthetic data: player behavior is simplified (no sessions, bonuses, churn, or responsible-gaming limits).
+- One mechanic and one 14-day window. No seasonality or novelty effect.
+- The margin in the simulation is constant. In reality, margin changes are a separate task that requires regulatory approval.
+- Power estimates use a normal approximation and assume independent players. They are a guideline, not a guarantee.
+- The stratification simulation: 40 runs are enough to estimate imbalance, but too few for precise NGR effect estimates.
 
-## 8. Быстрый старт
+## 8. Quick Start
 
 ```bash
 pip install -r requirements.txt
 python run_pipeline.py
 ```
 
-Результаты: `igaming_analytics.duckdb` (хранилище), `reports/results.md` (анализ основного запуска).
+Outputs: `igaming_analytics.duckdb` (warehouse) and `reports/results.md` (analysis of the main run).
 
-Сравнение дизайнов (отдельно, около нескольких минут):
+Design comparison (run separately; takes several minutes):
 
 ```bash
 cd scripts
 N_SEEDS=40 python simulate_designs.py
 ```
 
-Dbt-тесты отдельно:
+dbt tests on their own:
 
 ```bash
 cd dbt_project
@@ -196,32 +196,32 @@ set IGAMING_DB=..\igaming_analytics.duckdb
 dbt test
 ```
 
-На macOS и Linux вместо `set` используйте `export`.
+On macOS and Linux, use `export` instead of `set`.
 
-## 9. Структура проекта
+## 9. Project Structure
 
 ```
 ├── README.md
 ├── requirements.txt
-├── run_pipeline.py                  # полный запуск: данные → dbt → анализ
+├── run_pipeline.py                  # full run: data → dbt → analysis
 ├── scripts/
-│   ├── data_generator.py            # синтетические раундовые данные
-│   ├── ab_analysis.py               # CUPED, перестановки, кластерная проверка, мощность
-│   └── simulate_designs.py          # сравнение полной и стратифицированной рандомизации
+│   ├── data_generator.py            # synthetic round-level data
+│   ├── ab_analysis.py               # CUPED, permutations, cluster check, power
+│   └── simulate_designs.py          # comparison of complete and stratified randomization
 ├── dbt_project/
 │   ├── dbt_project.yml
 │   ├── profiles.yml
 │   ├── models/
 │   │   ├── sources.yml
-│   │   ├── staging/                 # stg_game_rounds + тесты
-│   │   └── marts/                   # fct_player_experiment + тесты
-│   └── tests/                       # singular-тесты данных
+│   │   ├── staging/                 # stg_game_rounds + tests
+│   │   └── marts/                   # fct_player_experiment + tests
+│   └── tests/                       # singular data tests
 └── reports/
-    ├── results.md                   # результаты основного запуска
-    ├── design_simulation.csv        # построчно: 40 запусков × 2 дизайна
-    └── design_summary.csv           # сводка сравнения дизайнов
+    ├── results.md                   # results of the main run
+    ├── design_simulation.csv        # row per run: 40 runs × 2 designs
+    └── design_summary.csv           # summary of the design comparison
 ```
 
-## Автор
+## Author
 
-**Василий Янов, кандидат технических наук**, Head of Data & Analytics / Lead Product & Financial Data Analyst.
+**Vasyl Yanov, Ph.D. (Candidate of Technical Sciences) | Data & Analytics Lead | Product & Financial Analytics.**
